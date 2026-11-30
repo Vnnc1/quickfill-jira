@@ -63,6 +63,7 @@
     [data-qf-card]:hover>.qf-card-actions,.qf-card-actions:focus-within{opacity:1;pointer-events:auto;transform:translate(0,-50%)}
     .qf-card-action{box-sizing:border-box;width:26px;height:26px;display:grid;place-items:center;padding:0;border-radius:50%;border:1px solid #467060;background:#1d2a24;color:#b6f1d5;cursor:pointer;transition:background .15s,color .15s,transform .15s,border-color .15s}
     .qf-card-action svg{width:14px;height:14px;display:block}
+    .qf-card-action[hidden]{display:none!important}
     .qf-card-action:hover,.qf-card-action:focus-visible{background:#4bce97;border-color:#4bce97;color:#102018;transform:scale(1.08)}
     .qf-card-action:focus-visible{outline:2px solid #4bce97;outline-offset:2px}
     .qf-card-action[aria-pressed="true"]{background:#4bce97;border-color:#4bce97;color:#102018}
@@ -374,12 +375,18 @@
   const columnLabel = name => name.trim().replace(/^[^\p{L}]+/u, '');
   const isDeployCol = name => /^deploy\b/i.test(columnLabel(name));
   const isDeployEntry = name => isDeployCol(name) || /^(?:pr|pull requests?|feito|done)(?:\s*\d+)?$/i.test(columnLabel(name));
+  /* Só entra no deploy o que já está em PR (Meeds) ou Feito (Sustentação): pela coluna do quadro ou pelo status. */
+  const isReadyCol = name => /^(?:pr|pull requests?|feito|done)(?:\s*\d+)?$/i.test(columnLabel(name || ''));
+  const isReadyStatus = name => /^(?:pr|pull requests?|feito|done)\b/i.test(columnLabel(name || ''));
+  let deployAllowed = new Set();
+  const canDeploy = (k, status) => deployList.includes(k) || deployAllowed.has(k) || (status !== undefined && isReadyStatus(status));
 
   const ICON_OPEN = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
   const ICON_DEPLOY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5l4-4 4 4M3.5 13h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const cardButtons = new Map();
   function paintCards() {
     const cards = active ? cardNodes() : new Map();
+    deployAllowed = new Set(active ? columns().filter(c => isReadyCol(c.name)).flatMap(c => c.keys) : []);
     for (const [node, actions] of cardButtons) {
       if (cards.get(actions.dataset.key) === node && actions.parentNode === node) continue;
       actions.remove();
@@ -410,13 +417,14 @@
           e.stopPropagation();
           const selected = cardAt(node);
           if (dialogOpen || !selected) return;
-          if (button.hasAttribute('data-deploy') || e.shiftKey) toggleDeploy(selected.key);
+          if (button.hasAttribute('data-deploy') || e.shiftKey) { if (canDeploy(selected.key)) toggleDeploy(selected.key); }
           else openIssue(selected.key);
         };
         node.append(actions);
         cardButtons.set(node, actions);
       }
       const deployButton = actions.lastElementChild;
+      deployButton.hidden = !canDeploy(k);
       const label = listed ? 'Tirar do deploy' : 'Colocar no deploy';
       if (deployButton.title !== label) {
         deployButton.title = label;
@@ -428,7 +436,7 @@
   document.addEventListener('click', (e) => {
     if (!active || dialogOpen || !e.shiftKey || e.target.closest?.('.qf-card-action')) return;
     const found = cardAt(e.target);
-    if (!found || !cardButtons.has(found.node)) return;
+    if (!found || !cardButtons.has(found.node) || !canDeploy(found.key)) return;
     e.preventDefault(); e.stopPropagation();
     toggleDeploy(found.key);
   }, true);
@@ -788,7 +796,7 @@
     const doing = isDoingStatus(it.status, it.cat);
     const t = today[it.key] || 0;
     return `<div class="ms-it ${main ? 'main' : ''} ${on ? 'on' : ''}">
-      <div class="ms-top"><span class="k">${esc(it.key)}</span><span class="pill ${statusTone(it.cat, it.status)}">${esc(it.status || '—')}</span></div>
+      <div class="ms-top"><span class="k">${esc(it.key)}</span><span class="pill ${statusTone(it.cat, it.status)}">${esc(it.status || '—')}</span>${!main && canDeploy(it.key, it.status) ? `<button class="ic sm ms-dep ${deployList.includes(it.key) ? 'on' : ''}" data-toggle-deploy="${esc(it.key)}" title="${deployList.includes(it.key) ? 'Tirar do deploy' : 'Colocar no deploy'}" aria-label="${deployList.includes(it.key) ? 'Tirar' : 'Colocar'} ${esc(it.key)} no deploy">${deployList.includes(it.key) ? '✓' : '⇪'}</button>` : ''}</div>
       <span class="ms-t" title="${esc(it.summary)}">${esc(it.summary)}</span>
       <div class="ms-ft">${on
         ? `<b class="clock" data-since="${focus.start}">${esc(clockText(focus.start))}</b><button class="play on" data-pause aria-label="Pausar e apontar ${esc(it.key)}" title="Pausar e apontar">⏸</button>`
@@ -819,7 +827,7 @@
         ${d.subs.length ? `<div class="sub">${d.parent ? 'Outras subtarefas' : 'Subtarefas'} <span class="muted">${d.subs.length}</span></div>
           <div class="ms-subs">${d.subs.map((x) => sideRow(x, today)).join('')}</div>` : ''}
         ${side.expanded ? `<div class="ms-acts">
-          <button class="btn sm" data-toggle-deploy="${esc(d.main.key)}">${deployList.includes(d.main.key) ? '✓ Na lista do deploy' : '⇪ Colocar no deploy'}</button>
+          ${canDeploy(d.main.key, d.main.status) ? `<button class="btn sm" data-toggle-deploy="${esc(d.main.key)}">${deployList.includes(d.main.key) ? '✓ Na lista do deploy' : '⇪ Colocar no deploy'}</button>` : ''}
           <button class="btn sm" data-copy="${esc(d.main.key)} — ${esc(d.main.summary)}">Copiar chave e título</button>
           <a class="btn sm" href="/browse/${esc(d.main.key)}" target="_blank" rel="noopener">Abrir em nova aba ↗</a></div>` : ''}`}`;
   }
@@ -1143,7 +1151,7 @@
       <span class="rw-pr"><span class="pill ${p ? prTone(p.state) : rd.tone}">${esc(p ? prLabel(p.state) : rd.txt)}</span></span>
       <span class="rw-tm" title="Apontado de ${esc(t.estTxt)}">${esc(t.txt)}</span>
       ${extra}
-      <button class="ic sm ${deployList.includes(r.key) ? 'on' : ''}" data-toggle-deploy="${esc(r.key)}" title="${deployList.includes(r.key) ? 'Tirar do deploy' : 'Colocar no deploy'}" aria-label="Deploy ${esc(r.key)}">${deployList.includes(r.key) ? '✓' : '+'}</button>
+      ${canDeploy(r.key, r.status) ? `<button class="ic sm ${deployList.includes(r.key) ? 'on' : ''}" data-toggle-deploy="${esc(r.key)}" title="${deployList.includes(r.key) ? 'Tirar do deploy' : 'Colocar no deploy'}" aria-label="Deploy ${esc(r.key)}">${deployList.includes(r.key) ? '✓' : '+'}</button>` : '<span class="ic-gap" aria-hidden="true"></span>'}
     </div>`;
   }
 

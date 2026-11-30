@@ -437,6 +437,9 @@ textarea.inp { resize: vertical; }
 .ms-it.main { border-color: var(--line-strong); }
 .ms-it.on { border-color: var(--accent-line); background: var(--accent-soft); }
 .ms-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.ms-top .ms-dep { margin-left: auto; width: 22px; height: 22px; font-size: 12px; }
+.ms-top .ms-dep.on { color: var(--ok); border-color: rgba(75, 206, 151, .6); }
+.ic-gap { display: inline-block; width: 24px; height: 24px; flex: none; }
 .ms-top .pill { font-size: 10.5px; padding: 0 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .ms-t { font-size: 12px; line-height: 1.35; color: var(--txt); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .ms-it.main .ms-t { font-weight: 650; -webkit-line-clamp: 3; }
