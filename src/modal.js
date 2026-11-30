@@ -4094,18 +4094,20 @@ function persistProg() {
   chrome.storage.local.set({ devProg: { ...DV.prog, from: DV.prog.from < min ? min : DV.prog.from, days } }).catch(() => {});
 }
 
-/**
- * Garante apontamentos de `from` até hoje, buscando SÓ o que falta
- * (antes: qualquer mudança relia o intervalo inteiro).
- */
-async function ensureProg(from, { force = false } = {}) {
+/** Completa o histórico até hoje e relê o dia em exibição para refletir edições no Jira. */
+async function ensureProg(from, { force = false, refreshDate } = {}) {
   const today = todayISO();
+  const read = (start, end) => send("MY_PROGRESS", { from: start, to: end,
+    force: force || Boolean(refreshDate && start <= refreshDate && refreshDate <= end) });
   if (force || !DV.prog) {
-    mergeProg(await send("MY_PROGRESS", { from, to: today, force }));
+    mergeProg(await read(from, today));
   } else {
     const jobs = [];
-    if (from < DV.prog.from) jobs.push(send("MY_PROGRESS", { from, to: addDaysIso(DV.prog.from, -1) }));
-    if (DV.prog.to < today) jobs.push(send("MY_PROGRESS", { from: addDaysIso(DV.prog.to, 1), to: today }));
+    if (from < DV.prog.from) jobs.push(read(from, addDaysIso(DV.prog.from, -1)));
+    if (DV.prog.to < today) jobs.push(read(addDaysIso(DV.prog.to, 1), today));
+    if (refreshDate && refreshDate >= DV.prog.from && refreshDate <= DV.prog.to) {
+      jobs.push(read(refreshDate, refreshDate));
+    }
     for (const r of await Promise.all(jobs)) mergeProg(r);
   }
   persistProg();
@@ -4126,16 +4128,12 @@ async function warmProg() {
   return true;
 }
 
-/** Atualiza só o dia de hoje e junta ao que já está carregado. */
-async function refreshTodayOnly() {
+/** Atualiza o dia que está aberto, inclusive depois de uma edição retroativa no Jira. */
+async function refreshSelectedDay() {
   if (!DV.prog) return;
-  const t = todayISO();
-  const fresh = await send("MY_PROGRESS", { from: t, to: t, force: true });
-  DV.prog.days[t] = fresh.days[t] || [];
-  DV.prog.workday = fresh.workday;
-  DV.prog.fetchedAt = fresh.fetchedAt;
-  DV.prog.to = t;
-  persistProg();
+  const date = DV.date;
+  await ensureProg(date, { refreshDate: date });
+  if (state.mode === "today" && DV.date === date) renderToday();
 }
 
 function scopeEntries(list) { return (list || []).filter((e) => inSpace(e.key)); }
@@ -4165,14 +4163,14 @@ async function loadToday({ force = false } = {}) {
     $("todayBox").classList.add("loading");
   }
   if (DV.prefs.team) loadTeamFor(d, { force });
-  if (ready && !force) return;
   try {
-    await ensureProg(need, { force });
+    await ensureProg(need, { force, refreshDate: d });
     if (seq !== DV.seq) return;
     renderToday();
   } catch (e) {
     if (seq !== DV.seq) return;
-    $("todayBox").innerHTML = "";
+    if (ready) renderToday();
+    else $("todayBox").innerHTML = "";
     note($("todayBox"), "err", e.message);
   } finally {
     if (seq === DV.seq) $("todayBox").classList.remove("loading");
@@ -4195,12 +4193,12 @@ function startTodayPolling() {
   stopTodayPolling();
   const every = Math.max(1, Number(DV.prefs.refreshMin) || 1) * 60 * 1000;
   DV.poll = setInterval(async () => {
-    if (!DV.prefs.autoRefresh || DV.date !== todayISO() || document.hidden) return;
+    if (!DV.prefs.autoRefresh || document.hidden) return;
     if (Date.now() < (DV.backoffUntil || 0)) return;   // o Jira pediu pausa
     try {
-      await refreshTodayOnly();
+      await refreshSelectedDay();
       DV.backoff = 0; DV.backoffUntil = 0;
-      if (state.mode === "today") { renderToday(); if (DV.prefs.team) loadTeamFor(DV.date); }
+      if (state.mode === "today" && DV.prefs.team) loadTeamFor(DV.date);
       if (ROLE !== "scrum") refreshDayPill();   // SCRUM não acompanha as próprias horas
     } catch (e) {
       if (isRateLimited(e?.message)) { DV.backoff = nextBackoff(DV.backoff); DV.backoffUntil = Date.now() + DV.backoff; }
@@ -4381,7 +4379,7 @@ function renderToday() {
   }
 
   const every = Math.max(1, Number(DV.prefs.refreshMin) || 1);
-  const foot = el("p", "muted xs m-foot", `Atualizado ${since(DV.prog.fetchedAt)}${isToday && DV.prefs.autoRefresh ? ` · atualiza sozinho a cada ${every === 1 ? "minuto" : `${every} minutos`}` : ""}.`);
+  const foot = el("p", "muted xs m-foot", `Atualizado ${since(DV.prog.fetchedAt)}${DV.prefs.autoRefresh ? ` · atualiza sozinho a cada ${every === 1 ? "minuto" : `${every} minutos`}` : ""}.`);
   box.appendChild(foot);
   if (isToday) updateDayPill(totalOf(DV.prog, d), goal);
 }
@@ -5093,10 +5091,7 @@ $("tdPrev").addEventListener("click", () => { DV.date = addDaysIso(DV.date, -1);
 $("tdNext").addEventListener("click", () => { let n = addDaysIso(DV.date, 1); while (isWeekendIso(n) && n < todayISO() && !(DV.prog?.days[n]?.length)) n = addDaysIso(n, 1); if (n <= todayISO()) { DV.date = n; loadToday(); } });
 $("tdToday").addEventListener("click", () => { DV.date = todayISO(); loadToday(); });
 $("tdDate").addEventListener("change", () => { if ($("tdDate").value) { DV.date = $("tdDate").value; loadToday(); } });
-$("tdRefresh").addEventListener("click", async () => {
-  try { await refreshTodayOnly(); } catch { /* segue com o recarregamento */ }
-  loadToday({ force: DV.date !== todayISO() });
-});
+$("tdRefresh").addEventListener("click", () => loadToday({ force: DV.date !== todayISO() }));
 $("tdCustom").addEventListener("click", () => {
   const box = $("customBox");
   const open = box.classList.toggle("hidden") === false;
@@ -5130,8 +5125,8 @@ $("dmDay").addEventListener("change", (e) => {
 $("pgSprint").addEventListener("change", () => { DV.sprintSel = $("pgSprint").value; loadProgress(); });
 $("dmRefresh").addEventListener("click", () => loadDemands({ force: true }));
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.mode === "today" && DV.date === todayISO() && DV.prog && DV.prefs.autoRefresh) {
-    refreshTodayOnly().then(() => state.mode === "today" && renderToday()).catch(() => {});
+  if (!document.hidden && state.mode === "today" && DV.prefs.autoRefresh) {
+    refreshSelectedDay().catch(() => {});
   }
 });
 

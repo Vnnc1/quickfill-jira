@@ -2,6 +2,10 @@
 
 Cada perfil tem a sua versão. Esta lista é preenchida pelo `npm run release`.
 
+## 4.9.1 (2026-11-30)
+
+- Atualize o QuickFill DEV para ver, na aba Hoje, os horários e as durações dos apontamentos que você editou no Jira, inclusive em dias anteriores.
+
 ## 4.9.0 (2026-11-30)
 
 - DashFill: ligue no quadro do Jira e acompanhe seu dia na lateral, com meta, linha do tempo e a demanda em andamento
