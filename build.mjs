@@ -188,7 +188,9 @@ export function writeUpdate(profiles, released = {}) {
   for (const role of ORDER) {
     const p = profiles[role], old = prev.packages?.[role] || {};
     packages[role] = { version: old.version || p.version, folder: p.folder, download: downloadOf(p.folder),
-      date: old.date || prev.date || "", notes: old.notes ?? prev.notes ?? "", hash: old.hash || "", ...(released[role] || {}) };
+      date: old.date || prev.date || "", notes: old.notes ?? prev.notes ?? "", hash: old.hash || "",
+      // o histórico (modal de novidades) dos perfis que não foram lançados agora continua o mesmo
+      ...(old.changelog ? { changelog: old.changelog } : {}), ...(released[role] || {}) };
   }
   const latest = Object.values(packages).reduce((a, b) => (cmpVersion(b.version, a.version) > 0 ? b : a));
   const last = Object.values(released)[0] || { date: prev.date || "", notes: prev.notes || "" };
