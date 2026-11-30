@@ -5,6 +5,7 @@ import { stageFrom, termsRx, normName } from "./lib/teamstats.js";
 import { classifyIssue, categoryText, meetingTypeOf } from "./lib/meeting-detect.js";
 import { createJiraClient } from "./lib/jira-client.js";
 import { searchIssues } from "./lib/jira-search.js";
+import { timelineRangeError } from "./lib/timeline-ranges.js";
 import { createAsyncCache, connectionKey } from "./lib/async-cache.js";
 
 /* ------------------------------------------------------------------ */
@@ -930,6 +931,8 @@ function inlineWorklogs(issue) {
 
 const BUSY_TTL_MS = 60 * 1000;
 const _busyCache = createAsyncCache({ ttlMs: BUSY_TTL_MS });
+// A busca do Jira pode devolver um worklog recém-excluído até o índice atualizar.
+const deletedTimelineLogs = new Map();
 
 /**
  * Seus apontamentos entre duas datas, agrupados por dia:
@@ -944,22 +947,26 @@ async function fetchMyBusy(from, to, cfg, { force = false } = {}) {
 
 async function loadMyBusy(from, to, cfg) {
   const me = await getMyself(cfg);
+  const connection = connectionKey(cfg);
+  for (const [key, expiry] of deletedTimelineLogs) if (expiry <= Date.now()) deletedTimelineLogs.delete(key);
   const jql = `worklogAuthor = currentUser() AND worklogDate >= "${from}" AND worklogDate <= "${to}"`;
   const issues = await runJql(jql, ["summary", "status", "parent", "worklog"], 1000, cfg);
   if (issues.length >= 1000) throw new Error("Há muitas demandas no período para conferir todos os apontamentos. Reduza o período e tente novamente.");
 
   const [fy, fm, fd] = from.split("-").map(Number);
   const [ty, tm, td] = addDays(to, 1).split("-").map(Number);
-  const after = new Date(fy, fm - 1, fd).getTime();
+  const after = new Date(fy, fm - 1, fd).getTime() - 1;
   const before = new Date(ty, tm - 1, td).getTime();
 
   const byDay = {};
   const push = (iss, w) => {
     if (w.author?.accountId !== me.accountId) return;
+    if (deletedTimelineLogs.has(JSON.stringify([connection, iss.key, String(w.id)]))) return;
     const slot = localSlot(w.started);
     if (slot.date < from || slot.date > to) return;
     (byDay[slot.date] ||= []).push({
       key: iss.key,
+      id: w.id == null ? null : String(w.id),
       summary: iss.fields?.summary || "",
       status: iss.fields?.status?.name || "",
       statusCategory: iss.fields?.status?.statusCategory?.key || "",
@@ -1324,10 +1331,10 @@ const issueInfo = (i) => ({
 });
 
 /** Busca os worklogs de uma issue no intervalo e devolve no formato do cache. */
-async function issueWorklogs(key, from, to, cfg) {
+async function issueWorklogs(key, from, to, cfg, forEdit = false) {
   const [fy, fm, fd] = from.split("-").map(Number);
   const [ty, tm, td] = addDays(to, 1).split("-").map(Number);
-  const after = new Date(fy, fm - 1, fd).getTime();
+  const after = new Date(fy, fm - 1, fd).getTime() - 1;
   const before = new Date(ty, tm - 1, td).getTime();
   const out = [];
   let startAt = 0;
@@ -1345,6 +1352,7 @@ async function issueWorklogs(key, from, to, cfg) {
         key,
         accountId: w.author.accountId,
         name: w.author.displayName || "—",
+        ...(forEdit ? { comment: w.comment, visibility: w.visibility } : {}),
         date: slot.date,
         start: slot.start,
         minutes: Math.round((w.timeSpentSeconds || 0) / 60),
@@ -3469,6 +3477,153 @@ async function statusMap() {
   }));
 }
 
+const timelineKey = /^[A-Z][A-Z0-9_]*-\d+$/;
+
+async function timelineIssues({ query = "", token }) {
+  const term = String(query).trim();
+  const words = term.match(/[\p{L}\p{N}]+/gu) || [];
+  const filter = !term ? "" : timelineKey.test(term.toUpperCase())
+    ? ` AND key = ${jqlString(term.toUpperCase())}`
+    : words.map(word => ` AND summary ~ ${jqlString(word + "*")}`).join("");
+  if (term && !filter) return { issues: [], token: null };
+  const page = await jira("/rest/api/3/search/jql", { method: "POST", readOnly: true, body: {
+    jql: `assignee = currentUser()${filter} ORDER BY updated DESC, key ASC`, fields: ["summary", "status"],
+    maxResults: 40, ...(token ? { nextPageToken: token } : {}),
+  } });
+  return { issues: page.issues.map(issueInfo), token: page.isLast ? null : page.nextPageToken || null };
+}
+
+// Serializa confirmações das abas. Consulta diretamente as issues recém-gravadas
+// enquanto o índice de worklogDate do Jira pode estar atrasado.
+let timelineWrites = Promise.resolve();
+const recentTimelineIssues = new Map();
+function queueTimelineWrite(operation) {
+  const task = timelineWrites.then(operation);
+  timelineWrites = task.catch(() => {});
+  return task;
+}
+
+async function writeTimeline({ date, ranges }) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || addDays(date, 0) !== date) throw Error("Data inválida.");
+  if (!Array.isArray(ranges) || !ranges.length || ranges.length > 1440) throw Error("Selecione ao menos um intervalo válido.");
+  const cfg = await getConfig();
+  const dayBounds = { start: 0, end: 1440 };
+  const checked = [];
+  for (const range of ranges) {
+    if (!timelineKey.test(range?.key)) throw Error("Demanda inválida.");
+    const error = timelineRangeError(range, dayBounds, checked);
+    if (error) throw Error(error);
+    const item = { key: range.key, start: range.start, end: range.end };
+    if (range.id != null) {
+      if (typeof range.id !== "string" || !/^\d+$/.test(range.id) || !Number.isInteger(range.original?.start) ||
+          !Number.isInteger(range.original?.end) || checked.some(r => r.id === range.id && r.key === range.key))
+        throw Error("Ajuste de apontamento inválido.");
+      item.id = range.id;
+      item.original = { start: range.original.start, end: range.original.end };
+    }
+    checked.push(item);
+  }
+  const keys = [...new Set(checked.map(r => r.key))];
+  const [assigned, byDay, me] = await Promise.all([
+    runJql(`assignee = currentUser() AND key in (${keys.join(",")})`, ["summary"], keys.length, cfg),
+    fetchMyBusy(date, date, cfg, { force: true }), getMyself(cfg),
+  ]);
+  const summaries = new Map(assigned.map(i => [i.key, i.fields?.summary || ""]));
+
+  const scope = JSON.stringify([connectionKey(cfg), date]);
+  const readKeys = new Set(keys);
+  for (const [id, recent] of recentTimelineIssues) {
+    if (Date.now() - recent.at > 120000) recentTimelineIssues.delete(id);
+    else if (recent.scope === scope) readKeys.add(recent.key);
+  }
+  const indexed = byDay[date] || [];
+  const entries = indexed.filter(e => !readKeys.has(e.key)).map(e => ({ ...e, end: e.start + e.minutes }));
+  const editKeys = new Set(checked.filter(r => r.id).map(r => r.key));
+  const editFields = new Map();
+  const direct = await mapLimit([...readKeys], 6, key => issueWorklogs(key, date, date, cfg, editKeys.has(key)));
+  for (const result of direct) {
+    if (!result.ok) throw Error(result.error);
+    for (const w of result.value) {
+      if (w.accountId !== me.accountId) continue;
+      entries.push({ key: w.key, id: w.id, summary: summaries.get(w.key) || indexed.find(e => e.key === w.key)?.summary || "",
+        start: w.start, end: w.start + w.minutes, minutes: w.minutes });
+      if (editKeys.has(w.key)) {
+        const v = w.visibility;
+        editFields.set(w.key + "/" + w.id, {
+          ...(w.comment != null ? { comment: w.comment } : {}),
+          ...(v ? { visibility: { type: v.type, ...(v.identifier ? { identifier: v.identifier } : { value: v.value }) } } : {}),
+        });
+      }
+    }
+  }
+  const saved = [], pending = [];
+  const isSource = (r, e) => r.id != null && r.id === e.id && r.key === e.key;
+  const untouched = entries.filter(e => !checked.some(r => isSource(r, e)));
+  let error = "";
+  for (const range of checked) {
+    const own = range.id ? entries.find(e => isSource(range, e)) : null;
+    if (range.id && !own) return { entries, saved, error: `O apontamento de ${range.key} não está mais entre os seus registros desse dia.` };
+    if (!summaries.has(range.key) && !entries.some(e => e.key === range.key))
+      throw Error(`${range.key} já não está atribuída a você e não tem apontamento seu nesse dia.`);
+    // Reconhece uma gravação já aceita pelo Jira quando a resposta se perdeu.
+    const sameTime = e => e.key === range.key && e.start === range.start && e.end === range.end;
+    if (own ? sameTime(own) : untouched.some(sameTime)) saved.push(range);
+    else {
+      if (own && (own.start !== range.original.start || own.end !== range.original.end))
+        return { entries, saved, error: `O horário de ${range.key} mudou no Jira. Remova o ajuste pendente e confira o registro atualizado.` };
+      error = timelineRangeError(range, dayBounds, untouched);
+      if (error) return { entries, saved, error };
+      pending.push(range);
+    }
+  }
+  // Libera os horários antigos antes de reutilizá-los. Mesmo se o Jira interromper
+  // a confirmação, a parte já gravada não deixa intervalos sobrepostos.
+  let occupied = entries.slice();
+  const ordered = [];
+  while (pending.length) {
+    const index = pending.findIndex(r => !occupied.some(e => !isSource(r, e) && r.start < e.end && r.end > e.start));
+    if (index < 0) return { entries, saved, error: "Dois ajustes dependem da troca de horários entre si. Confirme um horário livre intermediário primeiro." };
+    const [range] = pending.splice(index, 1);
+    occupied = occupied.filter(e => !isSource(range, e));
+    occupied.push(range);
+    ordered.push(range);
+  }
+  for (const range of ordered) {
+    const { key, start, end } = range, minutes = end - start;
+    recentTimelineIssues.set(JSON.stringify([scope, key]), { scope, key, at: Date.now() });
+    try {
+      const suffix = range.id ? "/" + range.id : "";
+      const worklog = await jira(`/rest/api/3/issue/${key}/worklog${suffix}?adjustEstimate=auto`, {
+        method: range.id ? "PUT" : "POST", cfg, body: { ...editFields.get(key + suffix), started: toJiraLocal(date, start), timeSpentSeconds: minutes * 60 },
+      });
+      const index = range.id ? entries.findIndex(e => e.key === key && e.id === range.id) : -1;
+      if (index >= 0) entries[index] = { ...entries[index], start, end, minutes };
+      else entries.push({ key, start, end, id: worklog?.id == null ? null : String(worklog.id),
+        summary: summaries.get(key) || entries.find(e => e.key === key)?.summary || "", minutes });
+      saved.push(range);
+    } catch (e) {
+      error = `${key} (${fmtHM(start)}–${fmtHM(end)}): ${e.message}`;
+      break;
+    } finally { clearBusyCache(); }
+  }
+  return { entries, saved, error };
+}
+
+async function deleteTimelineWorklog({ key, id, date, start, end }) {
+  if (!timelineKey.test(key) || typeof id !== "string" || !/^\d+$/.test(id)) throw Error("Apontamento inválido.");
+  const cfg = await getConfig();
+  const path = `/rest/api/3/issue/${key}/worklog/${id}`;
+  const [log, me] = await Promise.all([jira(path, { cfg }), getMyself(cfg)]);
+  if (!me.accountId || log.author?.accountId !== me.accountId) throw Error("Você só pode excluir seus próprios apontamentos.");
+  const slot = localSlot(log.started);
+  if (String(log.id) !== id || slot.date !== date || slot.start !== start || start + Math.round(log.timeSpentSeconds / 60) !== end)
+    throw Error("O apontamento mudou no Jira. Reabra a linha do tempo para conferir o horário.");
+  await jira(path + "?adjustEstimate=auto", { method: "DELETE", cfg });
+  deletedTimelineLogs.set(JSON.stringify([connectionKey(cfg), key, id]), Date.now() + 120000);
+  clearBusyCache();
+  return { key, id };
+}
+
 const VERSION = chrome.runtime.getManifest?.().version || "dev";
 
 const HANDLERS = {
@@ -3480,6 +3635,9 @@ const HANDLERS = {
   APPLY: (p) => applySingle(p),
   PLAN_PREVIEW: (p) => previewWorkday(p),
   DAY_REPORT: (p) => dayReport(p),
+  TIMELINE_ISSUES: timelineIssues,
+  TIMELINE_SAVE: p => queueTimelineWrite(() => writeTimeline(p)),
+  TIMELINE_DELETE: p => queueTimelineWrite(() => deleteTimelineWorklog(p)),
   TEAM_REPORT: (p) => teamReport(p),
   SPRINT_INFO: (p) => sprintInfo(p),
   MY_PROGRESS: (p) => myProgress(p),

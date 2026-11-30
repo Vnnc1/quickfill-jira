@@ -60,6 +60,170 @@ test("aviso de atualização entrega o histórico do perfil e preserva os dados 
   assert.equal(env.calls.length, 2);
 });
 
+test("editor da linha do tempo busca demandas da conta com filtro e paginação", async (t) => {
+  const env = await worker(t, ({ body }) => {
+    assert.match(body.jql, /^assignee = currentUser\(\)/);
+    return json({ issues: [{ key: "DEV-1", fields: { summary: "Ajuste" } }], nextPageToken: "outra" });
+  });
+  const first = await env.send("TIMELINE_ISSUES", { query: "Ajuste" });
+  assert.equal(first.data.issues[0].summary, "Ajuste");
+  assert.match(env.calls[0].body.jql, /summary ~ "Ajuste\*"/);
+  await env.send("TIMELINE_ISSUES", { query: "dev-1", token: first.data.token });
+  assert.equal(env.calls[1].body.nextPageToken, "outra");
+  assert.match(env.calls[1].body.jql, /key = "DEV-1"/);
+});
+
+test("editor confirma horários exatos, preserva as pausas e retoma após resposta perdida sem duplicar", async (t) => {
+  const logs = new Map(), date = "2026-11-30";
+  let loseResponse = true;
+  const env = await worker(t, ({ url, method, body }) => {
+    if (url.pathname.endsWith("/myself")) return json(me());
+    if (url.pathname.endsWith("/search/jql")) {
+      if (body.jql.includes("worklogDate")) return json({ issues: [] }); // índice atrasado
+      return json({ issues: ["DEV-1", "DEV-2"].map(key => ({ key, fields: { summary: "Demanda" } })) });
+    }
+    const key = url.pathname.match(/issue\/(DEV-\d+)\/worklog$/)?.[1];
+    assert.ok(key);
+    const worklogs = logs.get(key) || [];
+    if (method === "GET") return json({ worklogs, total: worklogs.length });
+    assert.equal(method, "POST");
+    worklogs.push({ ...body, author: me(), id: String(worklogs.length + 1) });
+    logs.set(key, worklogs);
+    if (loseResponse && key === "DEV-2") { loseResponse = false; throw Error("Conexão interrompida"); }
+    return json(worklogs.at(-1), 201);
+  });
+  const a = { key: "DEV-1", start: 665, end: 683 }, b = { key: "DEV-2", start: 710, end: 735 },
+    c = { key: "DEV-1", start: 735, end: 740 };
+  const submit = ranges => env.send("TIMELINE_SAVE", { date, ranges });
+  const invalid = await submit([a, { ...b, start: 680 }]);
+  assert.equal(invalid.ok, false);
+  assert.equal(env.calls.length, 0);
+  const wrongDay = await env.send("TIMELINE_SAVE", { date: "2026-02-31", ranges: [a] });
+  assert.equal(wrongDay.ok, false);
+  const first = await submit([a, b, c]);
+  assert.deepEqual(first.data.saved, [a]);
+  assert.match(first.data.error, /Conexão/);
+  const second = await submit([b, c]);
+  assert.deepEqual(second.data.saved, [b, c]);
+  assert.equal(second.data.error, "");
+  const conflict = await submit([{ ...c, start: 716, end: 719 }]); // outra demanda ainda fora do índice
+  assert.match(conflict.data.error, /DEV-2/);
+  const [retryA, retryB] = await Promise.all([submit([a]), submit([a])]);
+  assert.deepEqual(retryA.data.saved, [a]); assert.deepEqual(retryB.data.saved, [a]);
+  const posts = env.calls.filter(c => c.method === "POST" && c.url.pathname.endsWith("/worklog"));
+  assert.equal(posts.length, 3);
+  assert.deepEqual(posts.map(c => [c.body.started.slice(0, 16), c.body.timeSpentSeconds]), [
+    [date + "T11:05", 18 * 60], [date + "T11:50", 25 * 60], [date + "T12:15", 5 * 60],
+  ]);
+});
+
+test("editor bloqueia gravação em demanda reatribuída ou em horário ocupado em outra demanda", async (t) => {
+  let assigned = false;
+  const env = await worker(t, ({ url, body }) => {
+    if (url.pathname.endsWith("/myself")) return json(me());
+    if (url.pathname.endsWith("/search/jql") && body.jql.includes("worklogDate"))
+      return json({ issues: [{ key: "DEV-3", fields: { worklog: { total: 1, worklogs: [
+        { started: new Date(2026, 10, 30, 12).toISOString(), timeSpentSeconds: 30 * 60, author: me() },
+      ] } } }] });
+    if (url.pathname.endsWith("/search/jql")) return json({ issues: assigned ? [{ key: "DEV-1", fields: {} }] : [] });
+    return json({ worklogs: [], total: 0 });
+  });
+  const payload = { date: "2026-11-30", ranges: [{ key: "DEV-1", start: 700, end: 701 }, { key: "DEV-1", start: 723, end: 740 }] };
+  assert.equal((await env.send("TIMELINE_SAVE", payload)).ok, false);
+  assigned = true;
+  const conflict = await env.send("TIMELINE_SAVE", payload);
+  assert.match(conflict.data.error, /DEV-3/);
+  assert.equal(conflict.data.saved.length, 0);
+  assert.equal(env.calls.some(c => c.method === "POST" && c.url.pathname.endsWith("/worklog")), false);
+});
+
+test("exclusão da linha do tempo confere autor e horário e remove só o ID confirmado", async (t) => {
+  const date = "2026-11-30", started = new Date(2026, 10, 30, 11, 15).toISOString();
+  const payload = { key: "DEV-1", id: "27", date, start: 675, end: 705 };
+  const log = { id: "27", author: me("outro"), started, timeSpentSeconds: 1800 };
+  const identical = { ...log, id: "28", author: me() };
+  let deletes = 0, permitted = false;
+  const env = await worker(t, ({ url, method }) => {
+    if (url.pathname.endsWith("/myself")) return json(me());
+    if (url.pathname.endsWith("/search/jql")) return json({ issues: [{ key: "DEV-1",
+      fields: { worklog: { total: 2, worklogs: [log, identical] } } }] }); // índice atrasado após o DELETE
+    assert.ok(url.pathname.endsWith("/DEV-1/worklog/27"));
+    if (method === "GET") return json(log);
+    assert.equal(method, "DELETE");
+    assert.equal(url.searchParams.get("adjustEstimate"), "auto");
+    deletes++;
+    return permitted ? json(null, 204) : json({ errorMessages: ["Sem permissão"] }, 403);
+  });
+  assert.equal((await env.send("TIMELINE_DELETE", { ...payload, id: "inválido" })).ok, false);
+  assert.equal(env.calls.length, 0);
+  assert.match((await env.send("TIMELINE_DELETE", payload)).error, /próprios/);
+  log.author = me();
+  assert.match((await env.send("TIMELINE_DELETE", { ...payload, end: 706 })).error, /mudou/);
+  assert.equal(deletes, 0);
+  const report = async () => (await env.send("DAY_REPORT", { date, days: 1 })).data;
+  assert.deepEqual((await report()).entries.map(e => e.id), ["27", "28"]);
+  assert.match((await env.send("TIMELINE_DELETE", payload)).error, /403/);
+  assert.equal((await report()).total, 60);
+  permitted = true;
+  assert.deepEqual((await env.send("TIMELINE_DELETE", payload)).data, { key: "DEV-1", id: "27" });
+  const after = await report();
+  assert.deepEqual(after.entries.map(e => e.id), ["28"]);
+  assert.equal(after.total, 30);
+});
+
+test("histórico ajusta o worklog próprio pelo ID na data selecionada, mesmo após reatribuição", async (t) => {
+  const date = "2026-11-25";
+  let owner = "me", start = 620, duration = 30;
+  const comment = { type: "doc", version: 1, content: [] }, visibility = { type: "group", identifier: "equipe" };
+  const range = { key: "DEV-4", id: "414", start: 628, end: 666, original: { start: 620, end: 650 } };
+  const env = await worker(t, ({ url, method, body }) => {
+    const log = { id: "414", comment, visibility, author: me(owner), started: new Date(2026, 10, 25, 0, start).toISOString(), timeSpentSeconds: duration * 60 };
+    if (url.pathname.endsWith("/myself")) return json(me());
+    if (url.pathname.endsWith("/search/jql")) return json({ issues: body.jql.includes("worklogDate")
+      ? [{ key: range.key, fields: { summary: "Histórica", worklog: { total: 1, worklogs: [log] } } }] : [] });
+    if (method === "GET" && url.pathname.endsWith("/DEV-4/worklog")) return json({ worklogs: [log], total: 1 });
+    assert.equal(url.pathname, "/rest/api/3/issue/DEV-4/worklog/414");
+    assert.equal(method, "PUT");
+    assert.equal(body.started.slice(0, 16), date + "T10:28");
+    assert.deepEqual(body.comment, comment);
+    assert.deepEqual(body.visibility, visibility);
+    assert.equal(body.timeSpentSeconds, 38 * 60);
+    start = 628; duration = 38;
+    return json({ ...log, started: body.started, timeSpentSeconds: body.timeSpentSeconds });
+  });
+  const submit = (r, day = date) => env.send("TIMELINE_SAVE", { date: day, ranges: [r] });
+  owner = "colega";
+  assert.deepEqual((await submit(range)).data.saved, []);
+  owner = "me";
+  assert.deepEqual((await submit(range, "2026-11-26")).data.saved, []);
+  assert.match((await submit({ ...range, original: { start: 610, end: 650 } })).data.error, /mudou/);
+  assert.match((await submit({ ...range, id: "99" })).data.error, /não está/);
+  const ok = await submit(range);
+  assert.deepEqual(ok.data.saved, [range]);
+  assert.deepEqual(ok.data.entries.map(e => [e.id, e.start, e.end]), [["414", 628, 666]]);
+  assert.deepEqual((await submit(range)).data.saved, [range]);
+  assert.equal(env.calls.filter(c => c.method === "PUT").length, 1);
+  assert.equal(env.calls.some(c => c.method === "POST" && c.url.pathname.endsWith("/worklog")), false);
+});
+
+test("histórico libera o horário reduzido antes de criar o próximo intervalo", async (t) => {
+  const date = "2026-11-25";
+  const env = await worker(t, ({ url, method }) => {
+    if (url.pathname.endsWith("/myself")) return json(me());
+    if (url.pathname.endsWith("/search/jql")) return json({ issues: [{ key: "DEV-1", fields: { summary: "Teste", worklog: { total: 0, worklogs: [] } } }] });
+    if (method === "GET") return json({ total: 1, worklogs: [{ id: "17", author: me(),
+      started: new Date(2026, 10, 25, 12).toISOString(), timeSpentSeconds: 3600 }] });
+    return json({ id: method === "PUT" ? "17" : "18" });
+  });
+  const result = await env.send("TIMELINE_SAVE", { date, ranges: [
+    { key: "DEV-1", start: 750, end: 780 },
+    { key: "DEV-1", id: "17", original: { start: 720, end: 780 }, start: 720, end: 750 },
+  ] });
+  assert.equal(result.data.error, "");
+  assert.deepEqual(env.calls.filter(c => c.url.pathname.includes("/worklog") && c.method !== "GET").map(c => c.method), ["PUT", "POST"]);
+  assert.deepEqual(result.data.entries.map(e => [e.id, e.start, e.end]), [["17", 720, 750], ["18", 750, 780]]);
+});
+
 const adfContentText = (node) => typeof node === "string" ? node
   : [node?.text || "", ...(node?.content || []).map(adfContentText)].filter(Boolean).join("\n");
 

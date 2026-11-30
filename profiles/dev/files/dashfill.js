@@ -10,12 +10,14 @@
     { buildHistory, fmtSpan },
     { loadAccent },
     { clockText, autoStartCandidate, addSkip, worklogFor, isDoingStatus, enteredStatusAt },
+    { createTimelineEditor },
   ] = await Promise.all([
     import(url('lib/board-rules.js')),
     import(url('lib/dashfill-development.js')),
     import(url('lib/history.js')),
     import(url('lib/theme.js')),
     import(url('lib/focus-timer.js')),
+    import(url('lib/timeline-editor.js')),
   ]);
 
   /* ================================================================ */
@@ -28,8 +30,20 @@
   root.innerHTML = `<link rel="stylesheet" href="${url('dashfill.css')}">
     <button class="launch" aria-pressed="false" hidden><span class="mark">QF</span><span>DashFill</span><span class="sw" aria-hidden="true"><i></i></span></button>
     <div class="colbtns"></div>
-    <aside class="day" aria-label="Meu dia no QuickFill DEV" hidden></aside>
     <aside class="mside" aria-label="QuickFill DEV: cronômetro da demanda aberta" hidden></aside>
+    <aside class="day" id="df-day" aria-label="Meu dia no QuickFill DEV" hidden>
+      <div class="d-h"><span class="mark">QF</span><b>Meu dia</b><small></small>
+        <button class="ic sm" data-action="day-refresh" aria-label="Atualizar meu dia" title="Atualizar">↻</button>
+        <button class="ic sm" data-action="day-minimize" aria-label="Minimizar Meu dia" title="Minimizar Meu dia">−</button>
+        <button class="ic sm" data-action="day-collapse" aria-label="Fechar visão completa e voltar ao Meu dia" title="Voltar ao Meu dia">×</button>
+      </div>
+      <div class="day-content"></div>
+    </aside>
+    <div class="day-rail-tab">
+      <button class="btn compact-day" data-action="day-restore" aria-controls="df-day" aria-expanded="false" aria-label="Restaurar Meu dia" title="Restaurar Meu dia" hidden>
+        <span class="mark" aria-hidden="true">QF</span>Meu dia <b class="clock" aria-live="off" hidden></b><span class="day-chevron" aria-hidden="true"></span>
+      </button>
+    </div>
     <section class="dock" aria-label="DashFill" hidden>
       <div class="grip" title="Arraste para mudar a altura" aria-hidden="true"></div>
       <header class="bar">
@@ -38,7 +52,6 @@
         <div class="who"></div>
         <a class="btn sm issue-jira" target="_blank" rel="noopener" hidden>Abrir no Jira ↗</a>
         <nav class="modes" aria-label="Modos do DashFill"></nav>
-        <button class="btn compact-day" data-action="day">Meu dia</button>
         <div class="sizes" role="group" aria-label="Altura da barra"></div>
         <button class="ic" data-action="refresh" title="Atualizar" aria-label="Atualizar">↻</button>
         <button class="btn fold" data-action="fold" aria-expanded="false" aria-controls="df-panel"><span aria-hidden="true"></span><b>Abrir painel</b></button>
@@ -91,6 +104,7 @@
 
   const $ = (s) => root.querySelector(s);
   const launch = $('.launch'), day = $('.day'), dock = $('.dock'), colBox = $('.colbtns'), sideEl = $('.mside');
+  const dayContent = $('.day-content'), dayRailTab = $('.day-rail-tab'), dayTask = $('.compact-day'), taskClock = dayTask.querySelector('.clock');
   const body = $('.body'), tabsEl = $('.tabs'), whoEl = $('.who'), modesEl = $('.modes'), sizesEl = $('.sizes');
 
   /* ================================================================ */
@@ -549,16 +563,61 @@
     if (colBox.innerHTML !== html) colBox.innerHTML = html;
   }
 
+  let dayMinimized = false;
+  function updateDayVisibility() {
+    day.hidden = !active || dayMinimized || dayTask.disabled;
+    dayTask.hidden = !active || !day.hidden;
+  }
+
+  let boardBoundary = null, boardMain = null;
+  const boundaryObserver = new ResizeObserver(positionDay);
+  function positionDay() {
+    if (!active) return;
+    const main = document.querySelector('#jira-page-layout-main') || document.querySelector('main,[role="main"]');
+    const mainLeft = Math.max(0, main?.getBoundingClientRect().left || 0);
+    let rail, boundary = main;
+    for (const n of document.querySelectorAll('#ak-side-nav,#side-nav,[data-layout-slot="sideNav" i],[data-testid*="side-nav"],[data-testid*="sidebar"],nav,aside,[role="navigation"]')) {
+      const r = n.getBoundingClientRect();
+      if (r.left < 65 && r.width > 0 && r.right > (rail?.right || 0) && r.height > innerHeight * 0.4 &&
+          (r.width < innerWidth || n.matches('nav,aside,[role="navigation"]')) && n.checkVisibility({ visibilityProperty: true })) {
+        rail = r;
+        boundary = n;
+      }
+    }
+    // Em alguns quadros, só o contêiner externo do menu muda de largura durante o arraste.
+    for (let parent = rail && boundary.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const r = parent.getBoundingClientRect();
+      if (r.width >= innerWidth || r.right > mainLeft + 1) break;
+      if (r.right >= rail.right && r.left <= rail.left && r.height >= rail.height) {
+        rail = r;
+        boundary = parent;
+      }
+    }
+    if (boardBoundary !== boundary || boardMain !== main) {
+      boundaryObserver.disconnect();
+      if (boundary) boundaryObserver.observe(boundary);
+      if (main && main !== boundary) boundaryObserver.observe(main);
+      boardBoundary = boundary;
+      boardMain = main;
+    }
+    const railLeft = Math.max(0, rail?.left || 0);
+    const railRight = Math.min(innerWidth, rail?.right ?? mainLeft);
+    const railWidth = Math.max(0, railRight - railLeft);
+    host.style.setProperty('--rail-left', railLeft + 'px');
+    host.style.setProperty('--rail-width', railWidth + 'px');
+    host.style.setProperty('--rail-top', Math.max(0, rail?.top ?? 50) + 'px');
+    host.style.setProperty('--rail-bottom', Math.max(0, innerHeight - (rail?.bottom ?? innerHeight)) + 'px');
+    host.style.setProperty('--board-left', Math.max(mainLeft, railRight) + 'px');
+    // O atalho só passa ao rodapé do quadro quando o Jira recolhe a própria navegação.
+    dayTask.disabled = railWidth < 160;
+    if (dayTask.disabled && dayTask.parentNode === dayRailTab) sizesEl.before(dayTask);
+    else if (!dayTask.disabled && dayTask.parentNode !== dayRailTab) dayRailTab.append(dayTask);
+    dayTask.title = dayTask.disabled ? 'Amplie a lateral do Jira para mostrar Meu dia' : 'Restaurar Meu dia';
+    updateDayVisibility();
+  }
   function geometry() {
     if (!active) return;
-    let rail;
-    for (const n of document.querySelectorAll('[data-testid*="side-navigation"],[data-testid*="sidebar"],nav,aside,[role="navigation"]')) {
-      if (host.contains(n)) continue;
-      const r = n.getBoundingClientRect();
-      if (r.left >= -2 && r.left < 65 && r.width >= 100 && r.width <= 400 && r.height > innerHeight * 0.4) { rail = r; break; }
-    }
-    host.style.setProperty('--rail', (rail?.width || Math.min(200, innerWidth * 0.24)) + 'px');
-    host.style.setProperty('--left', (rail?.left || 0) + 'px');
+    positionDay();
     // Alguns quadros usam uma trilha horizontal independente, fixada no rodapé.
     let clearance = 0;
     const tracks = new Set(document.querySelectorAll('[role="scrollbar"],[data-testid*="scrollbar" i],[data-testid*="horizontal-scroll" i]'));
@@ -626,28 +685,61 @@
   /* Lateral: Meu dia                                                  */
   /* ================================================================ */
   let doingNow = [], dayData = null, dayMsg = null;
-  const dayHead = () => `<div class="d-h"><span class="mark">QF</span><b>Meu dia</b><small>${new Date().toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' })}</small><button class="ic sm" data-action="day-refresh" aria-label="Atualizar meu dia" title="Atualizar">↻</button></div>`;
+  // O Jira pode levar alguns segundos para incluir um worklog na busca do relatório.
+  let recentRanges = [];
+  const sameRange = (a, b) => a.key === b.key && (a.id && b.id ? a.id === b.id : a.start === b.start && a.end === b.end);
+  function withRecentRanges(rep) {
+    recentRanges = recentRanges.filter(r => r.until > Date.now());
+    const recent = recentRanges.filter(r => r.date === rep.date && r.url === rep.url);
+    if (!recent.length) return rep;
+    const entries = rep.entries.filter(e => !recent.some(r => sameRange(e, r)));
+    for (const r of recent) if (!r.deleted) entries.push(r);
+    return { ...rep, entries: entries.sort((a, b) => a.start - b.start), total: entries.reduce((sum, e) => sum + e.minutes, 0) };
+  }
+  const timeEditor = createTimelineEditor({ root, send, esc, onReturn: () => returnToDay('day-timeline'), onReport(rep, saved, removed) {
+    if (removed) {
+      cache.delete(removed.key);
+      if (lastLog?.key === removed.key && String(lastLog.id) === removed.id) { lastLog = null; dayMsg = null; }
+      recentRanges = recentRanges.filter(r => r.date !== rep.date || r.url !== rep.url || !sameRange(r, removed));
+      recentRanges.push({ ...removed, deleted: true, date: rep.date, url: rep.url, until: Date.now() + 120000 });
+    }
+    for (const r of saved) {
+      cache.delete(r.key);
+      const entry = rep.entries.find(e => sameRange(e, r));
+      if (entry) {
+        recentRanges = recentRanges.filter(e => e.date !== rep.date || e.url !== rep.url || !sameRange(e, entry));
+        recentRanges.push({ ...entry, date: rep.date, url: rep.url, until: Date.now() + 120000 });
+      }
+    }
+    const updated = withRecentRanges(rep);
+    if (dayData?.rep.date === rep.date && active) {
+      dayData.rep = { ...dayData.rep, entries: updated.entries, total: updated.total };
+      paintDay();
+    }
+    return updated;
+  } });
   const hhmm = (ms) => new Date(ms).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   async function refreshDay() {
-    if (!active || expandedDay) return;
+    if (!active || (expandedDay && !day.hidden)) return;
     const s = ++daySeq;
     refreshedAt = Date.now();
-    if (!dayData) day.innerHTML = dayHead() + note('Consultando a meta…');
+    $('.d-h small').textContent = new Date().toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit' });
+    if (!dayData && !expandedDay) dayContent.innerHTML = note('Consultando a meta…');
     try {
       const [rep, doing] = await Promise.all([
         send('DAY_REPORT', { days: 10 }),
         // A categoria "Em andamento" também traz PR, Deploy e Validação: filtra pelo status de desenvolvimento.
         jql('assignee = currentUser() AND statusCategory = "In Progress" ORDER BY updated DESC', ['summary', 'status'], 12, { expand: 'changelog' }).catch(() => []),
       ]);
-      if (s !== daySeq || !active || expandedDay) return;
+      if (s !== daySeq || !active) return;
       doingNow = doing.filter((i) => isDoingStatus(i.fields?.status?.name, i.fields?.status?.statusCategory?.key))
         .map((i) => ({ key: i.key, summary: i.fields?.summary || '', status: i.fields?.status?.name || '', enteredAt: enteredStatusAt(i.changelog?.histories) }))
         .sort((a, b) => (b.enteredAt || 0) - (a.enteredAt || 0));
-      dayData = { rep };
+      dayData = { rep: withRecentRanges(rep) };
       await followDoing();
       paintDay();
     } catch (e) {
-      if (s === daySeq && active && !expandedDay) day.innerHTML = dayHead() + note(e.message);
+      if (s === daySeq && active && !expandedDay) dayContent.innerHTML = note(e.message);
     }
   }
   /* O cronômetro acompanha o quadro: começa sozinho quando uma demanda sua entra em andamento
@@ -700,11 +792,13 @@
         ? `<button class="play on" data-pause aria-label="Pausar e apontar ${esc(d.key)}" title="Pausar e apontar">⏸</button>`
         : `<button class="play" data-play="${esc(d.key)}" data-title="${esc(d.summary)}" data-doing="1" aria-label="Iniciar o cronômetro em ${esc(d.key)}" title="${focus ? `Pausa ${esc(focus.key)} (aponta) e começa aqui` : 'Iniciar o cronômetro'}">▶</button>`}</div>`;
     }).join('');
-    day.innerHTML = dayHead() + `
+    const focusedAction = dayContent.contains(root.activeElement) && root.activeElement?.dataset.action;
+    dayContent.innerHTML = `
       <div class="goal">
         <span class="df-ring" style="--p:${pct}" role="img" aria-label="${esc(formatMinutes(m.total))} apontadas de ${esc(formatMinutes(m.goal))}"><span class="ring-v"><b>${esc(formatMinutes(m.total))}</b><small>${pct}%</small></span></span>
         <div class="goal-t"><b class="${done ? 'met' : ''}">${done ? 'Meta batida' : 'Faltam ' + esc(formatMinutes(m.goal - m.total))}</b><small>meta de ${esc(formatMinutes(m.goal))}</small></div>
       </div>
+      <div class="day-tl-head"><span>Linha do tempo</span><button class="ic sm" data-action="day-timeline" aria-haspopup="dialog" aria-label="Apontar na linha do tempo" title="Apontar na linha do tempo">+</button></div>
       <div class="tl" aria-label="Linha do tempo de hoje">${seg}${nowPct >= 0 ? `<em style="left:${nowPct}%"></em>` : ''}</div>
       <div class="tl-h"><span>${formatHM(wd.start)}</span><span>${formatHM(wd.end)}</span></div>
       ${timerCard()}
@@ -715,6 +809,7 @@
         <button data-mode="deploy" class="dq">Deploy <b>${deployList.length}</b></button>
       </div>
       <button class="lnk" data-action="day" aria-expanded="false">Abrir meu dia completo ›</button>`;
+    if (focusedAction) dayContent.querySelector(`[data-action="${CSS.escape(focusedAction)}"]`)?.focus({ preventScroll: true });
   }
   let msgTimer = 0;
   function showMsg(text, cls = '', undo = false) {
@@ -723,18 +818,29 @@
     msgTimer = setTimeout(() => { dayMsg = null; lastLog = undo ? null : lastLog; paintDay(); paintSide(); }, undo ? 30000 : 12000);
     paintDay(); paintSide();
   }
-  async function setDay(open) {
+  function returnToDay(action = 'day') {
+    if (!active || dialogOpen) return;
+    dayMinimized = false;
+    positionDay();
+    if (expandedDay) setDay(false);
+    (day.hidden ? dayTask : day.querySelector(`[data-action="${action}"]`))?.focus({ preventScroll: true });
+  }
+  function setDay(open) {
     expandedDay = open; daySeq++;
     day.classList.toggle('expanded', open);
-    if (!open) { refreshDay(); return; }
-    day.innerHTML = '<button class="lnk" data-action="day" aria-expanded="true">‹ Voltar para a lateral</button>';
+    if (!open) { dayContent.replaceChildren(); paintDay(); refreshDay(); return; }
+    dayContent.replaceChildren();
     const frame = document.createElement('iframe');
     frame.title = 'QuickFill DEV · Hoje';
     frame.src = url('modal.html?dashfill=day&tab=today');
-    day.append(frame);
+    dayContent.append(frame);
+    day.querySelector('[data-action="day-collapse"]').focus({ preventScroll: true });
   }
   window.addEventListener('message', (e) => {
-    if (expandedDay && e.source === day.querySelector('iframe')?.contentWindow && e.origin === new URL(url('')).origin && e.data?.type === 'DASHFILL_COLLAPSE') setDay(false);
+    if (expandedDay && e.source === day.querySelector('iframe')?.contentWindow && e.origin === new URL(url('')).origin && e.data?.type === 'DASHFILL_COLLAPSE') returnToDay();
+  });
+  day.addEventListener('keydown', e => {
+    if (expandedDay && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); returnToDay(); }
   });
 
   /* ================================================================ */
@@ -863,6 +969,11 @@
   /* Barra de baixo                                                    */
   /* ================================================================ */
   function drawBar() {
+    taskClock.hidden = !focus;
+    if (focus) {
+      taskClock.dataset.since = focus.start;
+      taskClock.textContent = clockText(focus.start);
+    } else { delete taskClock.dataset.since; }
     const fold = $('[data-action=fold]');
     $('[data-action=back]').hidden = folded;
     fold.querySelector('b').textContent = folded ? 'Abrir painel' : 'Recolher';
@@ -1460,7 +1571,15 @@
       return;
     }
     if (a === 'ms-refresh') { loadSide(side.key); refreshDay(); return; }
+    if (a === 'day-minimize' || a === 'day-restore') {
+      dayMinimized = a === 'day-minimize';
+      updateDayVisibility();
+      (day.hidden ? dayTask : $('[data-action=day-minimize]')).focus({ preventScroll: true });
+      return;
+    }
     if (a === 'day') setDay(!expandedDay);
+    else if (a === 'day-collapse') { e.stopPropagation(); returnToDay(); }
+    else if (a === 'day-timeline' && dayData) timeEditor.open(dayData.rep);
     else if (a === 'day-refresh') refreshDay();
     else if (a === 'refresh') { fieldIdsP = null; if (view === 'issue') openIssue(key, true); else { cache.clear(); render(); } }
     else if (a === 'fold') { folded = !folded; drawBar(); render(); }
@@ -1503,15 +1622,19 @@
     active = next;
     launch.setAttribute('aria-pressed', String(next));
     launch.title = next ? 'Desligar o DashFill' : 'Ligar o DashFill neste quadro';
-    day.hidden = dock.hidden = !next;
+    dock.hidden = !next;
+    dayMinimized = false;
+    updateDayVisibility();
     pageCss.disabled = !next;
     if (next) {
       drawBar(); geometry(); refreshDay(); paintCards();
     } else {
+      timeEditor.close();
       panelHistory.length = 0; deployColumn = null;
       seq++; daySeq++; dayData = null;
       key = ''; current = null; colView = null; expandedDay = false; folded = true; view = 'issue'; confirmBox = null; myKeys = null;
-      day.classList.remove('expanded'); day.replaceChildren(); body.replaceChildren(); colBox.replaceChildren();
+      day.classList.remove('expanded'); dayContent.replaceChildren(); body.replaceChildren(); colBox.replaceChildren();
+      boundaryObserver.disconnect(); boardBoundary = boardMain = null;
       sideEl.hidden = true; sideEl.replaceChildren(); side.key = ''; side.data = null;
       syncDeployLaunchers([]); releaseBoard(); paintCards(); paintRunStrip();
     }
@@ -1548,16 +1671,21 @@
     if (!active || dialogOpen) return;
 
     geometry(); reserveBoard(); paintCards(); paintRunStrip(); tick();
-    if (!document.hidden && !expandedDay && Date.now() - refreshedAt > 60000) refreshDay();
+    if (!document.hidden && Date.now() - refreshedAt > 60000) refreshDay();
   }
   const dialogSelector = 'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.jqf-backdrop';
   function updateDialog() {
-    const visible = [...document.querySelectorAll(dialogSelector)].some(el =>
-      !el.closest('[hidden],[aria-hidden="true"]') && el.checkVisibility({ visibilityProperty: true }));
+    const visible = [...document.querySelectorAll(dialogSelector)].some(el => {
+      if (el.closest('[hidden],[aria-hidden="true"],[inert]') || !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+    });
     if (visible === dialogOpen) { updateSide(); return; }
     dialogOpen = visible;
+    if (visible) timeEditor.close();
     // Com o modal aberto só o painel da demanda aparece; lateral, barra e botões de coluna somem.
     host.toggleAttribute('data-dialog', visible);
+    if (!visible && active) positionDay();
     placeColButtons();
     reserveBoard();
     updateSide();

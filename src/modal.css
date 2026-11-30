@@ -1825,4 +1825,20 @@ html.float .top-actions .ic { width: 28px; height: 28px; }
   .am-side { width: auto; max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--line); }
 }
 
-.dashfill-day #btnLayout, .dashfill-day #btnPop { display: none; }
+.dashfill-day :is(#btnLayout, #btnPop, #btnClose) { display: none; }
+@media (max-width: 400px) {
+  .dashfill-day .top { flex-wrap: wrap; padding: 6px 8px; }
+  .dashfill-day .brand { flex: 1 1 100%; }
+  .dashfill-day .top-actions { margin-left: auto; }
+  .dashfill-day .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 4px 8px 8px; }
+  .dashfill-day .spacebar { flex-wrap: wrap; margin: 0; padding: 0 8px 8px; }
+  .dashfill-day .spacebar .seg { flex-wrap: wrap; }
+  .dashfill-day .spacebar .seg button { padding-inline: 8px; }
+  .dashfill-day .scroll { padding-inline: 8px; }
+  .dashfill-day .daynav { flex-wrap: wrap; }
+  .dashfill-day .daynav .inp { min-width: 0; flex: 1 1 95px; }
+  .dashfill-day .dv-hero { flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px; }
+  .dashfill-day .bigring { width: 76px; height: 76px; }
+  .dashfill-day .dv-hero-side { width: 100%; }
+  .dashfill-day .chip { max-width: 100%; white-space: normal; }
+}

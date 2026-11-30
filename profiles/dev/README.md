@@ -14,7 +14,16 @@ Ligue pelo botão **DashFill** no canto do quadro. Ao passar o mouse num card ap
 dele, **+** (abre a demanda na barra de baixo) e **⇪** (coloca ou tira da lista do deploy). Os botões ficam
 por cima do próprio card, sem mudar a altura dele; um card na lista do deploy deixa o ⇪ sempre à vista.
 
-**Cronômetro no Meu dia** (lateral esquerda):
+**Cronômetro no Meu dia**
+
+Ao ligar o DashFill, o **Meu dia** abre sobre os links da barra lateral esquerda do Jira. Ao arrastar a borda da lateral, o cartão acompanha a largura dela. Clique em **−** para minimizá-lo.
+Ao minimizar, o cartão vira uma faixa **Meu dia** no rodapé da própria lateral esquerda. Se houver um cronômetro ativo, a faixa mostra o tempo em andamento. Clique nela para voltar à mesma tela.
+
+O **+** acima da linha do tempo abre o editor ao lado do cartão. Use as setas ou o calendário para escolher o dia. Em **Minhas demandas**, escolha a tarefa e preencha **Início** e **Fim** ou marque os dois pontos na linha. Para registrar uma pausa, adicione outro intervalo quando retomar o trabalho. Os intervalos a confirmar ficam no rodapé. Os rascunhos de cada data ficam disponíveis enquanto a aba do Jira estiver aberta.
+
+Clique em um trecho azul para selecionar a demanda daquele apontamento. Ela aparece em **Minhas demandas**, mesmo que hoje esteja atribuída a outra pessoa. **Abrir no Jira** abre a demanda em outra aba. Para corrigir o registro, altere os horários, clique em **Aplicar ao rascunho** e confira o horário anterior e o proposto. **Confirmar apontamento** grava as alterações do dia selecionado.
+
+Antes de confirmar, arraste o pino superior para ajustar o início ou o inferior para ajustar o fim. O horário, a duração e o total acompanham o arraste. Pelo teclado, selecione o pino com Tab e ajuste com as setas. Em **Apontamentos do dia**, clique em **Excluir** ao lado do registro e confirme em **Excluir do Jira**. Na visão completa, o **×** no cabeçalho do Meu dia devolve o cartão à lateral esquerda.
 
 - **Começa sozinho** quando uma demanda sua entra em *Em andamento* (até 15 min depois), contando da hora
   em que ela entrou. PR, Deploy, Validação e Impedido não contam como andamento.

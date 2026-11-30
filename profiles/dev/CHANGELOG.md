@@ -2,6 +2,13 @@
 
 Cada perfil tem a sua versão. Esta lista é preenchida pelo `npm run release`.
 
+## 4.9.2 (2026-11-30)
+
+- Atualize o QuickFill DEV para a versão 4.9.2. No Meu Dia, escolha a data e a demanda para registrar ou corrigir seus horários.
+- Digite o início e o fim ou arraste os pinos na linha do tempo. Revise os intervalos e o total do dia antes de confirmar.
+- Clique em um trecho já apontado para localizar a demanda, abri-la no Jira, ajustar o registro ou excluí-lo com confirmação.
+- Ao minimizar o Meu Dia, você pode restaurá-lo no rodapé da lateral esquerda e acompanhar o cronômetro nessa faixa.
+
 ## 4.9.1 (2026-11-30)
 
 - Atualize o QuickFill DEV para ver, na aba Hoje, os horários e as durações dos apontamentos que você editou no Jira, inclusive em dias anteriores.
